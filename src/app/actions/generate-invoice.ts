@@ -1,76 +1,160 @@
 "use server";
 
-import OpenAI from "openai";
+import { GoogleGenerativeAI, SchemaType, HarmCategory, HarmBlockThreshold } from "@google/generative-ai";
 import { createClient } from "@/utils/supabase/server";
-import { redirect } from "next/navigation";
 
-const openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-});
+const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY || "");
 
-export async function generateInvoice(prevState: any, formData: FormData) {
+// --- CONFIGURATION CONSTANTS ---
+
+const SAFETY_SETTINGS = [
+    {
+        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    },
+    {
+        category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    },
+    {
+        category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    },
+    {
+        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold: HarmBlockThreshold.BLOCK_ONLY_HIGH,
+    },
+];
+
+// Schema definition (Cast to any to avoid strict TS recursive type issues during build)
+const INVOICE_SCHEMA: any = {
+    type: SchemaType.OBJECT,
+    properties: {
+        customerName: { type: SchemaType.STRING, description: "Müşteri adı veya 'Bilinmiyor'" },
+        items: {
+            type: SchemaType.ARRAY,
+            items: {
+                type: SchemaType.OBJECT,
+                properties: {
+                    description: { type: SchemaType.STRING },
+                    quantity: { type: SchemaType.NUMBER },
+                    price: { type: SchemaType.NUMBER },
+                },
+                required: ["description", "quantity", "price"]
+            }
+        },
+        totalAmount: { type: SchemaType.NUMBER },
+        notes: { type: SchemaType.STRING },
+    },
+    required: ["customerName", "items", "totalAmount"]
+};
+
+// --- HELPER FUNCTIONS ---
+
+async function callGemini(modelName: string, base64Audio: string, mimeType: string) {
+    const model = genAI.getGenerativeModel({
+        model: modelName,
+        safetySettings: SAFETY_SETTINGS,
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: INVOICE_SCHEMA
+        },
+    });
+
+    return await model.generateContent([
+        "Sen uzman bir muhasebe asistanısın. Gönderilen ses kaydındaki Türkçe konuşmayı dinle. Alıcı ismi, satılan ürünler/hizmetler (adet, birim fiyat) ve toplam tutarı çıkar. Para birimi varsayılan olarak TRY'dir. Eğer adet söylenmediyse 1 kabul et. Tarih bugündür. Eğer konuşmadan net bir fatura çıkaramıyorsan, uydurma veri girme. customerName alanını 'ERROR_NO_DATA' olarak set et.",
+        {
+            inlineData: {
+                mimeType: mimeType,
+                data: base64Audio
+            }
+        }
+    ]);
+}
+
+async function tryGenerateWithFallback(base64Audio: string, mimeType: string) {
+    // PRIMARY: 'gemini-flash-latest' (Listede kesin var, stabil ve hızlı)
+    const PRIMARY_MODEL = "models/gemini-flash-latest";
+    // SECONDARY: 'gemini-2.0-flash' (Listede var, güçlü ama kota sorunu olabilir, yedek kalsın)
+    const SECONDARY_MODEL = "models/gemini-2.0-flash";
+
+    console.log(`⚡ Attempting Primary Model: ${PRIMARY_MODEL}...`);
+    try {
+        const result = await callGemini(PRIMARY_MODEL, base64Audio, mimeType);
+        console.log(`✅ Success using: ${PRIMARY_MODEL}`);
+        return result;
+    } catch (error: any) {
+        // Check for overload/availability errors
+        const errorMessage = error.message || "";
+        const isOverloaded = errorMessage.includes("429") ||
+            errorMessage.includes("503") ||
+            errorMessage.includes("Overloaded");
+
+        if (isOverloaded) {
+            console.warn(`⚠️ Primary model busy (${errorMessage}). Switching to Backup: ${SECONDARY_MODEL}...`);
+            try {
+                const result = await callGemini(SECONDARY_MODEL, base64Audio, mimeType);
+                console.log(`✅ Success using Backup: ${SECONDARY_MODEL}`);
+                return result;
+            } catch (backupError: any) {
+                console.error(`❌ Backup model also failed:`, backupError);
+                throw new Error("Sistem şu an çok yoğun. Lütfen 10 saniye bekleyip tekrar deneyin.");
+            }
+        } else {
+            // Rethrow non-transient errors (like Safety Block or Invalid Key)
+            throw error;
+        }
+    }
+}
+
+// --- MAIN ACTION ---
+
+export async function generateInvoice(prevState: { error?: string; success?: boolean; invoiceId?: string } | null, formData: FormData) {
     const audioFile = formData.get("audio") as File;
 
-    if (!audioFile) {
-        return { error: "Ses dosyası bulunamadı." };
+    if (!audioFile || audioFile.size < 1024) {
+        return { error: "Ses dosyası çok kısa veya boş. Lütfen tekrar konuşun." };
     }
 
     try {
-        // 1. Transcribe Audio (Whisper)
-        // ==========================================
-        console.log("🔊 Ses işleniyor...");
-        const transcription = await openai.audio.transcriptions.create({
-            file: audioFile,
-            model: "whisper-1",
-            language: "tr", // Türkçe'yi zorla
-        });
+        console.log("🔊 Ses dosyası Gemini'ye hazırlanıyor...");
 
-        const transcribedText = transcription.text;
-        console.log("📝 Metin:", transcribedText);
+        // 1. Audio Buffer Dönüşümü
+        const arrayBuffer = await audioFile.arrayBuffer();
+        const base64Audio = Buffer.from(arrayBuffer).toString("base64");
 
-        if (!transcribedText || transcribedText.length < 5) {
-            return { error: "Ses anlaşılamadı. Lütfen tekrar deneyin." };
+        // DEBUG: MimeType & Base64 Check
+        const mimeType = audioFile.type || "audio/webm";
+        console.log(`🔍 [DEBUG] Audio File: Size=${audioFile.size}, Type=${audioFile.type}, FallbackMime=${mimeType}`);
+        console.log(`🔍 [DEBUG] Base64 Preview: ${base64Audio.substring(0, 50)}...`);
+
+        // 2. Fallback Stratejisi ile Üretim
+        const result = await tryGenerateWithFallback(base64Audio, mimeType);
+
+        const responseText = result.response.text();
+        console.log("📊 [DEBUG] RAW Gemini Response:", responseText);
+
+        let invoiceData;
+        try {
+            invoiceData = JSON.parse(responseText);
+        } catch (e) {
+            console.error("JSON Parse Error:", e);
+            return { error: "Yapay zeka yanıtı okunamadı (JSON Parse Hatası)." };
         }
 
-        // 2. Extract Data (GPT-4o-mini)
-        // ==========================================
-        console.log("🧠 Yapay zeka analiz ediyor...");
-        const completion = await openai.chat.completions.create({
-            model: "gpt-4o-mini",
-            messages: [
-                {
-                    role: "system",
-                    content: `Sen profesyonel bir muhasebe asistanısın. 
-          Kullanıcının söylediği fatura detaylarını analiz et.
-          
-          Şu kurallara uy:
-          1. Para birimi her zaman TRY (TL) varsayılacak.
-          2. Adet belirtilmemişse 1 kabul et.
-          3. Tarih bugün (${new Date().toLocaleDateString("tr-TR")}).
-          
-          Çıktıyı SADECE şu JSON formatında ver:
-          {
-            "customerName": "string (Müşteri adı veya 'Bilinmiyor')",
-            "items": [
-              { "description": "string (Ürün/Hizmet adı)", "quantity": number, "price": number }
-            ],
-            "totalAmount": number (Toplam tutar),
-            "notes": "string (Varsa ek notlar)"
-          }`
-                },
-                {
-                    role: "user",
-                    content: transcribedText,
-                },
-            ],
-            response_format: { type: "json_object" },
-        });
+        // 2.1 SEMANTIC VALIDATION (Debugging Mode)
+        // Gemini 'uydurma' veri dönmüşse veya boş fatura üretmişse engelle.
+        if (
+            invoiceData.customerName === "ERROR_NO_DATA" ||
+            (invoiceData.totalAmount === 0 && (!invoiceData.items || invoiceData.items.length === 0))
+        ) {
+            console.warn("⚠️ Semantic Validation Failed:", invoiceData);
+            return {
+                error: `Validasyon Reddedildi: Tutar=${invoiceData.totalAmount}, İsim=${invoiceData.customerName}, Kalem Sayısı=${invoiceData.items?.length}`
+            };
+        }
 
-        const result = JSON.parse(completion.choices[0].message.content || "{}");
-        console.log("📊 Analiz Sonucu:", result);
-
-        // 3. Save to Supabase
-        // ==========================================
+        // 3. Supabase Kayıt & Freemium Kontrolü
         const supabase = await createClient();
         const { data: { user } } = await supabase.auth.getUser();
 
@@ -78,7 +162,7 @@ export async function generateInvoice(prevState: any, formData: FormData) {
             return { error: "Oturum süresi dolmuş. Lütfen tekrar giriş yapın." };
         }
 
-        // 0. Limit Kontrolü (Freemium Check)
+        // Limit Kontrolü
         const { data: userProfile } = await supabase
             .from("users")
             .select("plan, invoice_count")
@@ -93,14 +177,15 @@ export async function generateInvoice(prevState: any, formData: FormData) {
             }
         }
 
+        // Kayıt
         const { data: invoice, error: dbError } = await supabase
             .from("invoices")
             .insert({
                 user_id: user.id,
-                customer_name: result.customerName || "İsimsiz Müşteri",
-                total_amount: result.totalAmount || 0,
-                items_json: result.items || [],
-                notes: result.notes,
+                customer_name: invoiceData.customerName || "İsimsiz Müşteri",
+                total_amount: invoiceData.totalAmount || 0,
+                items_json: invoiceData.items || [],
+                notes: invoiceData.notes || "",
                 status: "draft",
             })
             .select()
@@ -111,7 +196,7 @@ export async function generateInvoice(prevState: any, formData: FormData) {
             return { error: "Veritabanına kaydedilemedi." };
         }
 
-        // 4. Increment Count
+        // Sayaç Artır
         if (userProfile) {
             await supabase
                 .from("users")
@@ -122,7 +207,12 @@ export async function generateInvoice(prevState: any, formData: FormData) {
         return { success: true, invoiceId: invoice.id };
 
     } catch (err: any) {
-        console.error("AI Error:", err);
-        return { error: "İşlem sırasında bir hata oluştu: " + err.message };
+        console.error("Gemini AI Error:", err);
+        // User-friendly error message
+        let userMessage = "Yapay zeka servisinde hata oluştu.";
+        if (err.message && err.message.includes("Sistem şu an çok yoğun")) {
+            userMessage = err.message;
+        }
+        return { error: userMessage + " (" + (err.message || "Bilinmiyor") + ")" };
     }
 }

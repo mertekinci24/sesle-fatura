@@ -6,9 +6,17 @@ export async function GET(request: Request) {
     const code = searchParams.get("code");
     const next = searchParams.get("next") ?? "/dashboard";
 
+    console.log(`🔐 Auth Callback Hit. Code present: ${!!code}, Next: ${next}`);
+
     if (code) {
         const supabase = await createClient();
+        console.log("🔄 Exchanging code for session...");
         const { error } = await supabase.auth.exchangeCodeForSession(code);
+
+        if (error) {
+            console.error("❌ Auth Exchange Error:", error.message);
+            return NextResponse.redirect(`${origin}/login?error=${encodeURIComponent(error.message)}`);
+        }
 
         if (!error) {
             const forwardedHost = request.headers.get("x-forwarded-host");

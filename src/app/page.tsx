@@ -1,10 +1,37 @@
+"use client";
+
+import { useState, useEffect } from "react";
 import Link from "next/link";
-import Image from "next/image";
-import { Mic, Share2, ShieldCheck, ArrowRight, Star, Check } from "lucide-react";
+import { Mic, Share2, ShieldCheck, ArrowRight, Check, LogOut, LayoutDashboard } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { createClient } from "@/utils/supabase/client";
+import { useRouter } from "next/navigation";
 
 export default function LandingPage() {
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const router = useRouter();
+
+  useEffect(() => {
+    const checkSession = async () => {
+      const supabase = createClient();
+      const { data: { session } } = await supabase.auth.getSession();
+      setIsLoggedIn(!!session);
+
+      // NOT: Landing page'i herkese açık tutuyoruz, redirect yapmıyoruz.
+      // Ancak session varsa Navbar durumu değişiyor.
+    };
+    checkSession();
+  }, []);
+
+  const handleLogout = async () => {
+    const supabase = createClient();
+    await supabase.auth.signOut();
+    setIsLoggedIn(false);
+    router.refresh();
+    router.push("/login");
+  };
+
   return (
     <div className="min-h-screen bg-white font-sans text-slate-900">
       {/* NAVBAR */}
@@ -15,12 +42,33 @@ export default function LandingPage() {
             <span className="font-bold text-xl tracking-tight">SesleFatura</span>
           </div>
           <div className="flex items-center gap-4">
-            <Link href="/login" className="text-sm font-medium text-slate-600 hover:text-slate-900">
-              Giriş Yap
-            </Link>
-            <Button asChild className="bg-blue-600 hover:bg-blue-700 text-white rounded-full px-6">
-              <Link href="/login">Hemen Başla</Link>
-            </Button>
+            {isLoggedIn ? (
+              <>
+                <Button asChild variant="ghost" className="text-slate-600">
+                  <Link href="/dashboard">
+                    <LayoutDashboard className="w-4 h-4 mr-2" />
+                    Panel
+                  </Link>
+                </Button>
+                <Button
+                  variant="outline"
+                  className="rounded-full border-red-200 text-red-600 hover:bg-red-50"
+                  onClick={handleLogout}
+                >
+                  <LogOut className="w-4 h-4 mr-2" />
+                  Çıkış Yap
+                </Button>
+              </>
+            ) : (
+              <>
+                <Link href="/login" className="text-sm font-medium text-slate-600 hover:text-slate-900">
+                  Giriş Yap
+                </Link>
+                <Button asChild className="bg-blue-600 hover:bg-blue-700 text-white rounded-full px-6">
+                  <Link href="/login">Hemen Başla</Link>
+                </Button>
+              </>
+            )}
           </div>
         </div>
       </nav>

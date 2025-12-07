@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { useAudioRecorder } from "@/hooks/use-audio-recorder";
 import { generateInvoice } from "@/app/actions/generate-invoice";
 import { upgradePlan } from "@/app/actions/upgrade-plan";
+import { createClient } from "@/utils/supabase/client"; // Added import
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -16,25 +17,44 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { useRouter } from "next/navigation";
-import { Mic, Square, Loader2, Sparkles, CheckCircle2 } from "lucide-react";
+import { Mic, Square, Loader2, Sparkles, CheckCircle2, LogOut } from "lucide-react"; // Added LogOut
 
 export default function DashboardPage() {
-    const { isRecording, recordingBlob, startRecording, stopRecording, resetRecording } = useAudioRecorder();
+    const { isRecording, startRecording, stopRecording } = useAudioRecorder();
     const [isProcessing, setIsProcessing] = useState(false);
     const [showPaywall, setShowPaywall] = useState(false);
     const [isUpgrading, setIsUpgrading] = useState(false);
+    const [userEmail, setUserEmail] = useState<string | null>(null); // Added state
     const router = useRouter();
 
-    // Blob oluşunca otomatik gönder
+    // Session Check
     useEffect(() => {
-        if (recordingBlob) {
-            handleUpload(recordingBlob);
-        }
-    }, [recordingBlob]);
+        const checkSession = async () => {
+            const supabase = createClient();
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) {
+                router.push("/login");
+            } else {
+                setUserEmail(user.email || null);
+            }
+        };
+        checkSession();
+    }, [router]);
 
-    const handleMicClick = () => {
+    const handleLogout = async () => {
+        const supabase = createClient();
+        await supabase.auth.signOut();
+        router.push("/login");
+    };
+
+
+
+    const handleMicClick = async () => {
         if (isRecording) {
-            stopRecording();
+            const blob = await stopRecording();
+            if (blob) {
+                handleUpload(blob);
+            }
         } else {
             startRecording();
             toast.info("Dinliyorum... (Durdurmak için tekrar bas)");
@@ -53,17 +73,14 @@ export default function DashboardPage() {
 
             if (result.error === "LIMIT_REACHED") {
                 setShowPaywall(true);
-                resetRecording();
             } else if (result.error) {
                 toast.error(result.error);
-                resetRecording();
             } else if (result.success && result.invoiceId) {
                 toast.success("Fatura taslağı oluşturuldu! 🚀");
                 router.push(`/invoices/${result.invoiceId}`);
             }
         } catch (e) {
             toast.error("Beklenmedik bir hata oluştu.");
-            resetRecording();
         } finally {
             setIsProcessing(false);
         }
@@ -87,8 +104,32 @@ export default function DashboardPage() {
     };
 
     return (
-        <main className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 flex flex-col items-center justify-center p-4">
-            <div className="max-w-md w-full text-center space-y-8">
+        <main className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 flex flex-col items-center justify-center p-4 relative">
+            {/* HEADER */}
+            <header className="absolute top-0 left-0 w-full p-6 flex justify-between items-center z-10">
+                <div className="flex items-center gap-2">
+                    <Mic className="w-6 h-6 text-blue-600" />
+                    <span className="font-bold text-xl tracking-tight text-slate-900">SesleFatura</span>
+                </div>
+                <div className="flex items-center gap-4">
+                    {userEmail && (
+                        <span className="text-sm font-medium text-slate-500 hidden sm:block">
+                            {userEmail}
+                        </span>
+                    )}
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-slate-500 hover:text-red-500 hover:bg-red-50"
+                        onClick={handleLogout}
+                    >
+                        <LogOut className="w-4 h-4 mr-2" />
+                        Çıkış Yap
+                    </Button>
+                </div>
+            </header>
+
+            <div className="max-w-md w-full text-center space-y-8 mt-16">
 
                 {/* Durum Metni */}
                 <div className="h-12">
@@ -112,7 +153,7 @@ export default function DashboardPage() {
                 <div className="relative group">
                     {/* Pulse Effect */}
                     {isRecording && (
-                        <div className="absolute inset-0 bg-red-400 rounded-full animate-ping opacity-20"></div>
+                        <div className="absolute inset-0 bg-red-400 rounded-full animate-ping opacity-20 pointer-events-none"></div>
                     )}
 
                     <Button
